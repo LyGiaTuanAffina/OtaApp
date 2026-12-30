@@ -16,7 +16,7 @@ function App() {
 
   return (
     <SafeAreaProvider>
-      <Text>gggg goosdfo asdfasdf0ád</Text>
+      <Text>hello</Text>
     </SafeAreaProvider>
   );
 }
