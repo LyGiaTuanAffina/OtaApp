@@ -2,98 +2,128 @@ package com.fe.ota
 
 import android.content.Context
 import android.util.Log
-import com.google.gson.Gson
-import okhttp3.Call
-import okhttp3.Callback
-import okhttp3.HttpUrl.Companion.toHttpUrl
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
-import okhttp3.Response
 import java.io.File
-import java.io.FileOutputStream
 import java.io.IOException
-import java.io.InputStream
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.thread
 
-class OtaService(val context: Context, val gson: Gson) {
-    private val prefs = context.getSharedPreferences("OTA_SERVICE", Context.MODE_PRIVATE)
-    private fun insertBundleFile(bundleByteStream: InputStream) {
-        val file = File(context.filesDir, "/index.android.bundle.pending");
-        bundleByteStream.use { `in` ->
-            FileOutputStream(file).use { out ->
-                val buffer = ByteArray(8192)
-                var read: Int
-                while ((`in`.read(buffer).also { read = it }) != -1) {
-                    out.write(buffer, 0, read)
-                }
-            }
-        }
-        prefs.edit().putBoolean("newBundle", true).putBoolean("canUseCustomBundle", true).commit();
-    }
+/**
+ * Chọn bundle để chạy và tải bundle mới.
+ *
+ * Chỉ lưu 2 id: bundle đã tải và bundle bị crash. Dữ liệu tách theo native version nên
+ * khi app lên native version mới thì không chạy nhầm bundle của bản cũ.
+ */
+class OtaService(context: Context, nativeVersionId: String, private val api: OtaApi) {
+    private val prefs =
+        context.getSharedPreferences("OTA_SERVICE_$nativeVersionId", Context.MODE_PRIVATE)
+    private val bundleDir = File(context.filesDir, "ota/$nativeVersionId")
 
+    // null nghĩa là đang chạy bundle có sẵn trong app
+    @Volatile
+    private var runningBundleId: String? = null
+    private var isCrashHandled = false
+
+    /** Đường dẫn bundle đã tải, null thì chạy bundle có sẵn trong app. */
     fun getBundleFilePath(): String? {
-        val newBundle = prefs.getBoolean("newBundle", false);
-        val bundleFile = File(context.filesDir, "/index.android.bundle")
-        if (newBundle) {
-            val file = File(context.filesDir, "/index.android.bundle.pending");
-            file.renameTo(bundleFile);
-            prefs.edit().putBoolean("newBundle", false).commit();
+        val bundleId = prefs.getString(BUNDLE_ID, null) ?: return null
+        val bundleFile = getBundleFile(bundleId)
+        if (bundleId == prefs.getString(CRASHED_BUNDLE_ID, null) || !bundleFile.exists()) {
+            return null
         }
-        val canUseCustomBundle = prefs.getBoolean("canUseCustomBundle", false)
-        return if (canUseCustomBundle && bundleFile.exists()) bundleFile.absolutePath else null;
+
+        // Dọn bundle cũ trước khi chạy bundle mới
+        bundleDir.listFiles()?.filter { it != bundleFile }?.forEach { it.delete() }
+        runningBundleId = bundleId
+        return bundleFile.absolutePath
     }
 
-    private val client: OkHttpClient = OkHttpClient.Builder().connectTimeout(300, TimeUnit.SECONDS)
-        .readTimeout(300, TimeUnit.SECONDS).writeTimeout(300, TimeUnit.SECONDS).build()
-
-    fun getBundle(
-    ) {
-        val nativeVersion = "1.0.0"
-        val appId = "7"
-        val deviceId = "1";
-
-        val url = "http://192.168.5.83:3000/bundle".toHttpUrl().newBuilder()
-            .addQueryParameter("nativeVersion", nativeVersion)
-            .addQueryParameter("appId", appId)
-            .addQueryParameter("deviceId", deviceId)   // tự encode
-            .build()
-
-        val request = Request.Builder().url(url).get().build()
-
-        client.newCall(request).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                Log.e("gg HTTP", "Lỗi gọi ${call.request().url}", e)
-
-                // In chuỗi nguyên nhân
-                var c: Throwable? = e
-                while (c != null) {
-                    Log.e("gg HTTP", "  -> ${c.javaClass.name}: ${c.message}")
-                    c = c.cause
-                }
-                // OkHttp thử nhiều địa chỉ (IPv4/IPv6...) và gắn lỗi của từng lần thử vào suppressed
-                e.suppressed.forEach {
-                    Log.e(
-                        "gg HTTP",
-                        "  suppressed: ${it.javaClass.name}: ${it.message}"
-                    )
-                }
+    /** Kiểm tra và tải bundle mới, bundle tải xong được dùng ở lần mở app sau. */
+    fun checkUpdateInBackground() {
+        thread(name = "ota-update") {
+            try {
+                checkUpdate()
+            } catch (e: Exception) {
+                Log.e(TAG, "Check update fail", e)
             }
-
-            override fun onResponse(call: Call, response: Response) {
-                response.use {
-                    if (response.code == 200) {
-                        insertBundleFile(response.body!!.byteStream())
-                    }
-                }
-            }
-        })
+        }
     }
 
-    fun handleFail(e: Exception) {
-        Log.d("Fail load bundle", "${e.message}")
-        prefs.edit().putBoolean("canUseCustomBundle", false).commit();
+    internal fun checkUpdate() {
+        val bundleId = api.getBundleId()
+        // Id được dùng làm tên file
+        if (bundleId.isEmpty() || !bundleId.all { it in '0'..'9' }) {
+            throw IOException("Bundle id is invalid: $bundleId")
+        }
+
+        if (bundleId == prefs.getString(CRASHED_BUNDLE_ID, null)) {
+            Log.d(TAG, "Ignore bundle $bundleId, it crashed before")
+            return
+        }
+
+        val bundleFile = getBundleFile(bundleId)
+        if (bundleId == prefs.getString(BUNDLE_ID, null) && bundleFile.exists()) {
+            Log.d(TAG, "Bundle $bundleId is up to date")
+            return
+        }
+
+        val links = api.getBundleLinks(bundleId)
+        if (links.isEmpty()) {
+            throw IOException("Bundle $bundleId has no links")
+        }
+
+        // Tải vào file tạm, đủ mọi phần rồi mới đổi tên và lưu id
+        bundleDir.mkdirs()
+        val tempFile = File(bundleDir, "download.tmp")
+        tempFile.outputStream().use { output ->
+            links.forEach { api.download(it, output) }
+        }
+        if (!tempFile.renameTo(bundleFile)) {
+            throw IOException("Cannot save bundle $bundleId")
+        }
+        prefs.edit().putString(BUNDLE_ID, bundleId).commit()
+        Log.d(TAG, "Bundle $bundleId is ready for the next launch")
+    }
+
+    /**
+     * Ghi nhớ bundle vừa crash để không chạy lại và báo lỗi về backend. Trả về false nếu
+     * đang chạy bundle có sẵn trong app, khi đó khởi động lại cũng không hết lỗi.
+     *
+     * Một lần crash có thể gọi hàm này nhiều lần từ nhiều thread, các lần sau phải đợi lần
+     * đầu báo lỗi xong.
+     */
+    @Synchronized
+    fun handleCrash(e: Exception): Boolean {
+        val bundleId = runningBundleId ?: return false
+        if (isCrashHandled) {
+            return true
+        }
+        isCrashHandled = true
+
+        Log.e(TAG, "Bundle $bundleId crashed", e)
+        prefs.edit().putString(CRASHED_BUNDLE_ID, bundleId).commit()
+        reportCrash(bundleId, e)
+        return true
+    }
+
+    // App sắp bị tắt để khởi động lại nên phải đợi gửi xong, nhưng không đợi quá lâu
+    private fun reportCrash(bundleId: String, e: Exception) {
+        val reportThread = thread(name = "ota-report") {
+            try {
+                api.reportError(bundleId, e.stackTraceToString().take(MAX_MESSAGE_LENGTH))
+                Log.d(TAG, "Report crash of bundle $bundleId success")
+            } catch (ex: Exception) {
+                Log.e(TAG, "Report crash fail", ex)
+            }
+        }
+        reportThread.join(REPORT_TIMEOUT)
+    }
+
+    private fun getBundleFile(bundleId: String) = File(bundleDir, "$bundleId.bundle")
+
+    private companion object {
+        const val TAG = "OtaService"
+        const val BUNDLE_ID = "bundleId"
+        const val CRASHED_BUNDLE_ID = "crashedBundleId"
+        const val MAX_MESSAGE_LENGTH = 4000
+        const val REPORT_TIMEOUT = 3000L
     }
 }

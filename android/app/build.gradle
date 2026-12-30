@@ -72,6 +72,20 @@ def enableProguardInReleaseBuilds = false
  */
 def jscFlavor = 'io.github.react-native-community:jsc-android:2026004.+'
 
+// Cấu hình OTA, đặt trong android/local.properties (không commit) hoặc truyền bằng -P:
+//   OTA_SERVER_URL=http://<ip backend>:3001
+//   OTA_NATIVE_VERSION_ID=<id của native version trên portal>
+//   OTA_APP_PASSWORD=<mật khẩu của native version>
+def localProperties = new Properties()
+def localPropertiesFile = rootProject.file("local.properties")
+if (localPropertiesFile.exists()) {
+    localPropertiesFile.withReader("UTF-8") { localProperties.load(it) }
+}
+def otaConfig = { String name ->
+    def value = localProperties.getProperty(name) ?: project.findProperty(name) ?: ""
+    return groovy.json.JsonOutput.toJson(value.toString().trim())
+}
+
 android {
     ndkVersion rootProject.ext.ndkVersion
     buildToolsVersion rootProject.ext.buildToolsVersion
@@ -84,6 +98,9 @@ android {
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 1
         versionName "1.0"
+        ["OTA_SERVER_URL", "OTA_NATIVE_VERSION_ID", "OTA_APP_PASSWORD"].each { name ->
+            buildConfigField "String", name, otaConfig(name)
+        }
     }
     signingConfigs {
         debug {
