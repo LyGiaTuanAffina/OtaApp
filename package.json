@@ -36,6 +36,14 @@
     "react-test-renderer": "19.3.0",
     "typescript": "^6.0.3"
   },
+  "codegenConfig": {
+    "name": "OtaAppSpec",
+    "type": "modules",
+    "jsSrcsDir": "specs",
+    "android": {
+      "javaPackageName": "com.fe.ota"
+    }
+  },
   "engines": {
     "node": ">= 22.11.0"
   }

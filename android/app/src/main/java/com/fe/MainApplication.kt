@@ -12,6 +12,7 @@ import com.facebook.react.ReactNativeApplicationEntryPoint.loadReactNative
 import com.facebook.react.defaults.DefaultReactHost.getDefaultReactHost
 import com.fe.ota.OtaApi
 import com.fe.ota.OtaService
+import com.fe.ota.OtaUpdatePackage
 
 class MainApplication : Application(), ReactApplication {
 
@@ -25,7 +26,9 @@ class MainApplication : Application(), ReactApplication {
 
         getDefaultReactHost(
             context = applicationContext,
-            packageList = PackageList(this).packages.apply {},
+            packageList = PackageList(this).packages.apply {
+                add(OtaUpdatePackage(otaService))
+            },
             jsBundleFilePath = bundleFilePath,
             useDevSupport = false,
             exceptionHandler = { e ->

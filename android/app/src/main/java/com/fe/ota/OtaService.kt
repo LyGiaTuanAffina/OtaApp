@@ -22,6 +22,11 @@ class OtaService(context: Context, nativeVersionId: String, private val api: Ota
     private var runningBundleId: String? = null
     private var isCrashHandled = false
 
+    // Bundle tải xong trong lần mở app này và các nơi đang đợi nó
+    private val updateLock = Any()
+    private var readyBundleId: String? = null
+    private val updateListeners = mutableListOf<(String) -> Unit>()
+
     /** Đường dẫn bundle đã tải, null thì chạy bundle có sẵn trong app. */
     fun getBundleFilePath(): String? {
         val bundleId = prefs.getString(BUNDLE_ID, null) ?: return null
@@ -81,6 +86,26 @@ class OtaService(context: Context, nativeVersionId: String, private val api: Ota
         }
         prefs.edit().putString(BUNDLE_ID, bundleId).commit()
         Log.d(TAG, "Bundle $bundleId is ready for the next launch")
+        notifyUpdateReady(bundleId)
+    }
+
+    /** Gọi listener một lần khi bundle mới tải xong, đã tải xong từ trước thì gọi ngay. */
+    fun onUpdateReady(listener: (String) -> Unit) {
+        val bundleId = synchronized(updateLock) {
+            if (readyBundleId == null) {
+                updateListeners.add(listener)
+            }
+            readyBundleId
+        }
+        bundleId?.let(listener)
+    }
+
+    private fun notifyUpdateReady(bundleId: String) {
+        val listeners = synchronized(updateLock) {
+            readyBundleId = bundleId
+            updateListeners.toList().also { updateListeners.clear() }
+        }
+        listeners.forEach { it(bundleId) }
     }
 
     /**
