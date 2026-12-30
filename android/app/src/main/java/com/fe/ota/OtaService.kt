@@ -36,7 +36,8 @@ class OtaService(context: Context, nativeVersionId: String, private val api: Ota
         }
 
         // Dọn bundle cũ trước khi chạy bundle mới
-        bundleDir.listFiles()?.filter { it != bundleFile }?.forEach { it.delete() }
+        val currentDir = getBundleDir(bundleId)
+        bundleDir.listFiles()?.filter { it != currentDir }?.forEach { it.deleteRecursively() }
         runningBundleId = bundleId
         return bundleFile.absolutePath
     }
@@ -54,7 +55,7 @@ class OtaService(context: Context, nativeVersionId: String, private val api: Ota
 
     internal fun checkUpdate() {
         val bundleId = api.getBundleId()
-        // Id được dùng làm tên file
+        // Id được dùng làm tên thư mục
         if (bundleId.isEmpty() || !bundleId.all { it in '0'..'9' }) {
             throw IOException("Bundle id is invalid: $bundleId")
         }
@@ -70,23 +71,34 @@ class OtaService(context: Context, nativeVersionId: String, private val api: Ota
             return
         }
 
+        // Có thư mục nghĩa là đã tải đủ từ trước, ví dụ target đổi qua bản khác rồi đổi lại
+        if (!bundleFile.exists()) {
+            downloadBundle(bundleId)
+        }
+        prefs.edit().putString(BUNDLE_ID, bundleId).commit()
+        Log.d(TAG, "Bundle $bundleId is ready for the next launch")
+        notifyUpdateReady(bundleId)
+    }
+
+    // Tải và giải nén ở chỗ tạm, đủ hết rồi mới đổi tên thành thư mục của bundle
+    private fun downloadBundle(bundleId: String) {
         val links = api.getBundleLinks(bundleId)
         if (links.isEmpty()) {
             throw IOException("Bundle $bundleId has no links")
         }
 
-        // Tải vào file tạm, đủ mọi phần rồi mới đổi tên và lưu id
         bundleDir.mkdirs()
         val tempFile = File(bundleDir, "download.tmp")
         tempFile.outputStream().use { output ->
             links.forEach { api.download(it, output) }
         }
-        if (!tempFile.renameTo(bundleFile)) {
+
+        val tempDir = File(bundleDir, "$bundleId.tmp")
+        BundleArchive.extract(tempFile, tempDir)
+        tempFile.delete()
+        if (!tempDir.renameTo(getBundleDir(bundleId))) {
             throw IOException("Cannot save bundle $bundleId")
         }
-        prefs.edit().putString(BUNDLE_ID, bundleId).commit()
-        Log.d(TAG, "Bundle $bundleId is ready for the next launch")
-        notifyUpdateReady(bundleId)
     }
 
     /** Gọi listener một lần khi bundle mới tải xong, đã tải xong từ trước thì gọi ngay. */
@@ -142,7 +154,11 @@ class OtaService(context: Context, nativeVersionId: String, private val api: Ota
         reportThread.join(REPORT_TIMEOUT)
     }
 
-    private fun getBundleFile(bundleId: String) = File(bundleDir, "$bundleId.bundle")
+    // Mỗi bundle một thư mục, ảnh nằm cạnh file bundle
+    private fun getBundleDir(bundleId: String) = File(bundleDir, bundleId)
+
+    private fun getBundleFile(bundleId: String) =
+        File(getBundleDir(bundleId), BundleArchive.BUNDLE_NAME)
 
     private companion object {
         const val TAG = "OtaService"
