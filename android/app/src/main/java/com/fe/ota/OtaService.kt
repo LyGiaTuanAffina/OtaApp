@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import java.io.File
 import java.io.IOException
+import java.util.zip.ZipFile
 import kotlin.concurrent.thread
 
 /**
@@ -94,10 +95,54 @@ class OtaService(context: Context, nativeVersionId: String, private val api: Ota
         }
 
         val tempDir = File(bundleDir, "$bundleId.tmp")
-        BundleArchive.extract(tempFile, tempDir)
+        extract(tempFile, tempDir)
         tempFile.delete()
         if (!tempDir.renameTo(getBundleDir(bundleId))) {
             throw IOException("Cannot save bundle $bundleId")
+        }
+    }
+
+    // File tải về là zip gồm bundle và ảnh, hoặc chỉ là file bundle (bản cũ không kèm ảnh).
+    // Ảnh nằm cạnh bundle để React Native tìm thấy
+    private fun extract(file: File, targetDir: File) {
+        targetDir.deleteRecursively()
+        if (!targetDir.mkdirs()) {
+            throw IOException("Cannot create $targetDir")
+        }
+
+        if (isZip(file)) {
+            unzip(file, targetDir)
+        } else {
+            file.copyTo(File(targetDir, BUNDLE_NAME))
+        }
+
+        if (!File(targetDir, BUNDLE_NAME).isFile) {
+            throw IOException("Bundle file is missing in the archive")
+        }
+    }
+
+    // File zip luôn bắt đầu bằng "PK", còn file bundle thì không
+    private fun isZip(file: File): Boolean {
+        return file.inputStream().use { it.read() == 'P'.code && it.read() == 'K'.code }
+    }
+
+    private fun unzip(file: File, targetDir: File) {
+        val rootPath = targetDir.canonicalPath + File.separator
+        ZipFile(file).use { zip ->
+            for (entry in zip.entries()) {
+                val output = File(targetDir, entry.name)
+                // Tên file trong zip không được trỏ ra ngoài thư mục của bundle
+                if (!output.canonicalPath.startsWith(rootPath)) {
+                    throw IOException("Archive entry is invalid: ${entry.name}")
+                }
+                if (entry.isDirectory) {
+                    continue
+                }
+                output.parentFile?.mkdirs()
+                zip.getInputStream(entry).use { input ->
+                    output.outputStream().use { input.copyTo(it) }
+                }
+            }
         }
     }
 
@@ -158,10 +203,11 @@ class OtaService(context: Context, nativeVersionId: String, private val api: Ota
     private fun getBundleDir(bundleId: String) = File(bundleDir, bundleId)
 
     private fun getBundleFile(bundleId: String) =
-        File(getBundleDir(bundleId), BundleArchive.BUNDLE_NAME)
+        File(getBundleDir(bundleId), BUNDLE_NAME)
 
     private companion object {
         const val TAG = "OtaService"
+        const val BUNDLE_NAME = "bundle"
         const val BUNDLE_ID = "bundleId"
         const val CRASHED_BUNDLE_ID = "crashedBundleId"
         const val MAX_MESSAGE_LENGTH = 4000
